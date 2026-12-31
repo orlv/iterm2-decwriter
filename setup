@@ -1,0 +1,450 @@
+#!/bin/zsh -f
+set -eu
+setopt pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+entry=${0:A}
+cd "${entry:h}"
+[[ $(uname -s) == Darwin ]] || { print -u2 'This utility requires macOS.'; exit 1; }
+
+domain=com.googlecode.iterm2
+support="$HOME/Library/Application Support/iTerm2"
+folder="$support/DECwriter"
+record="$folder/.setup"
+profile="$support/DynamicProfiles/DECwriter.json"
+guid=$(plutil -extract Profiles.0.Guid raw theme/DECwriter.json)
+defaultKey="Default Bookmark Guid"
+appearance=system
+scripts="$support/Scripts"
+skin="${XDG_DATA_HOME:-$HOME/.local/share}/mc/skins/greenbar.ini"
+font="$HOME/Library/Fonts/PinfeedMono-Regular.ttf"
+cjk="$HOME/Library/Fonts/PinfeedCJK-Regular.ttf"
+hook='if [ "${ITERM_PROFILE-}" = DECwriter ]; then
+    export MC_SKIN=greenbar
+fi'
+snippet=$'\n'"$hook"$'\n'
+rc=''
+case "${SHELL:-}" in
+    */zsh|zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    */bash|bash)
+        rc="$HOME/.bash_profile"
+        for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+            if [[ -f $f ]]; then rc=$f; break; fi
+        done ;;
+esac
+
+fail() { print -u2 -r -- "$1"; exit 1; }
+
+confirm() {
+    local answer
+    read -r "answer?$1 " || return 1
+    [[ $answer == [yY] || $answer == [yY][eE][sS] || ( -z $answer && $1 == *'[Y/n]' ) ]]
+}
+
+build() {
+    if ! xcode-select -p >/dev/null 2>&1; then
+        confirm "Open Apple's Command Line Tools installer? [Y/n]" || exit 0
+        xcode-select --install
+        read -r "?Press Return when the Apple installer finishes. "
+    fi
+    xcrun --find clang++ >/dev/null || fail 'Apple Command Line Tools are required.'
+    /usr/bin/curl --version | grep -q 'Protocols:.* ws ' ||
+        fail 'This build requires a macOS version with WebSockets in the system libcurl.'
+    print 'Building Pinfeed, generating the CJK font and printing the paper...'
+    make -s build APPEARANCE="$appearance"
+    print 'Build complete in dist/.'
+}
+
+ensure_app() {
+    local app="$HOME/Applications/iTerm.app"
+    if [[ -d /Applications/iTerm.app || -d $app ]]; then return; fi
+    if [[ $(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier("com.googlecode.iterm2").isNil()') == false ]]; then
+        return
+    fi
+    confirm 'Download the signed stable iTerm2 app to ~/Applications? [y/N]' ||
+        fail 'Installation cancelled. iTerm2 is required.'
+    local tmp
+    tmp=$(mktemp -d "$PWD/dist/tmp/app.XXXXXXXX")
+    trap "rm -rf -- ${(q)tmp}" EXIT
+    curl --fail --location --proto '=https' --proto-redir '=https' --progress-bar \
+        https://iterm2.com/downloads/stable/latest -o "$tmp/app.zip"
+    ditto -x -k "$tmp/app.zip" "$tmp"
+    codesign --verify --deep --strict -R='anchor apple generic and identifier "com.googlecode.iterm2" and certificate leaf[subject.OU] = "H7V7XYVQ7D"' "$tmp/iTerm.app" ||
+        fail 'Invalid iTerm2 signature. Installation cancelled.'
+    spctl --assess --type execute "$tmp/iTerm.app" || fail 'Gatekeeper rejected the iTerm2 download.'
+    mkdir -p "$HOME/Applications"
+    mv -n "$tmp/iTerm.app" "$app"
+}
+
+read_pref() {
+    defaults read "$domain" "$1" 2>/dev/null || true
+}
+
+write_pref() {
+    if [[ -z $2 ]]; then
+        defaults delete "$domain" "$1"
+    elif [[ $1 == Terminal* ]]; then
+        defaults write "$domain" "$1" -int "$2"
+    elif [[ $2 == 1 ]]; then
+        defaults write "$domain" "$1" -bool true
+    else
+        defaults write "$domain" "$1" -bool false
+    fi
+}
+
+set_default() {
+    local id=$1
+    local tool=dist/Pinfeed
+    if [[ ! -x $tool && -f $record/helper.sha && -x $folder/Pinfeed &&
+          $(digest "$folder/Pinfeed") == "$(<"$record/helper.sha")" ]]; then
+        tool="$folder/Pinfeed"
+    fi
+    if [[ -S $support/private/socket && -x $tool ]] && "$tool" --default "$id"; then
+        return
+    fi
+    defaults write "$domain" "$defaultKey" -string "$id"
+    print 'The default profile will apply on the next iTerm2 launch.'
+}
+
+digest() {
+    shasum -a 256 < "$1" | cut -d ' ' -f1
+}
+
+stop_feed() {
+    [[ -f $folder/Pinfeed ]] || return 0
+    local pid
+    for pid in ${(f)"$(lsof -t -a -u "$USER" -d txt "$folder/Pinfeed" || true)"}; do
+        if [[ $(ps -p "$pid" -o comm=) == "$folder/Pinfeed" ]]; then
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
+}
+
+usage='Usage: ./setup [build|uninstall|install [system|light|dark]|theme [system|light|dark]]'
+case ${1-} in
+    build) build; exit 0 ;;
+    -h|--help) print -r -- "$usage"; exit 0 ;;
+    ''|install|uninstall|theme) ;;
+    *) fail "$usage" ;;
+esac
+
+zmodload zsh/mapfile
+[[ ! -L $record && ! -L $folder ]] || fail 'Refusing to manage a symlinked installation directory.'
+if [[ -f $record/appearance ]]; then
+    appearance=$(<"$record/appearance")
+fi
+if [[ $(read_pref UseCustomScriptsFolder) == 1 ]]; then
+    scripts=$(read_pref CustomScriptsFolder)
+    [[ $scripts == /* ]] || fail 'Cannot locate the custom iTerm2 scripts folder.'
+fi
+
+# Older installations used the shared launcher. Only adopt our own script.
+startup="$scripts/AutoLaunch/Pinfeed.scpt"
+legacy=0
+if [[ ! -d $record && -f $profile && $(plutil -extract Profiles.0.Guid raw "$profile" 2>/dev/null) == $guid ]]; then
+    legacy=1
+    if [[ -f $scripts/AutoLaunch.scpt ]] &&
+        [[ $(osadecompile "$scripts/AutoLaunch.scpt" 2>/dev/null) == "$(<src/AutoLaunch.applescript)" ]]; then
+        startup="$scripts/AutoLaunch.scpt"
+    fi
+fi
+for key in rc skin startup; do
+    if [[ -f $record/$key.path ]]; then typeset "$key=$(<"$record/$key.path")"; fi
+done
+
+typeset -A target payload prefs
+target=(helper "$folder/Pinfeed" paper "$folder/Greenbar-60.png" graphite "$folder/Graphite-60.png" startup "$startup"
+        profile "$profile" font "$font" cjk "$cjk" skin "$skin")
+payload=(helper dist/Pinfeed paper dist/Greenbar-60.png graphite dist/Graphite-60.png startup dist/AutoLaunch.scpt
+         profile dist/DECwriter.json font theme/PinfeedMono-Regular.ttf
+         cjk dist/PinfeedCJK-Regular.ttf skin theme/greenbar.ini)
+prefs=(TerminalMargin 40 TerminalVMargin 2 EnableAPIServer 1 AutoComposer 0)
+typeset -a items
+items=(font cjk skin paper graphite helper startup profile)
+
+start_feed() {
+    local key
+    [[ -S $support/private/socket ]] || return 0
+    if lsof -t -a -u "$USER" -d txt "$target[helper]" >/dev/null 2>&1; then return 0; fi
+    for key in helper startup; do
+        [[ -f $target[$key] && -f $record/$key.sha && ! -L $target[$key] &&
+           $(digest "$target[$key]") == "$(<"$record/$key.sha")" ]] || return 0
+    done
+    # Launch from iTerm2 so the helper outlives the terminal that ran setup.
+    if [[ $startup == "$scripts/"* ]] && osascript -e 'on run argv' \
+            -e 'set scriptName to item 1 of argv' \
+            -e 'tell application id "com.googlecode.iterm2" to launch API script named scriptName' \
+            -e 'end run' "${startup#"$scripts/"}"; then
+        return 0
+    fi
+    "$target[helper]" </dev/null >/dev/null 2>&1 &!
+}
+
+# Compare parsed plists because an older build used a different JSON layout.
+legacy_match() {
+    case $1 in
+        profile)
+            local expected
+            expected=$(plutil -replace 'Profiles.0.Background Image Location' -string "$target[paper]" -o - theme/DECwriter.json) || return 1
+            # The original manual profile used a bottom-aligned, tiled sheet.
+            if [[ $(plutil -extract 'Profiles.0.Background Image Mode' raw "$profile") == 1 ]]; then
+                expected=$(print -r -- "$expected" | plutil -replace 'Profiles.0.Background Image Mode' -integer 1 -o - -) || return 1
+            fi
+            # Accept the original manual profile only when every other setting matches.
+            if [[ $(plutil -extract 'Profiles.0.Non Ascii Font' raw "$profile") == 'PinfeedMono-Regular 12' ]]; then
+                expected=$(print -r -- "$expected" |
+                    plutil -replace 'Profiles.0.Non Ascii Font' -string 'PinfeedMono-Regular 12' -o - - |
+                    plutil -replace 'Profiles.0.Use Non-ASCII Font' -bool false -o - -) || return 1
+            fi
+            cmp -s <(print -r -- "$expected" | plutil -convert xml1 -o - -) \
+                   <(plutil -convert json -o - "$profile" | plutil -convert xml1 -o - -) ;;
+        paper) [[ $(digest "$target[paper]") == 239fd1a8bd4f23f33f1f8eb7c51fb979839979a90c69fe5246a54931d509da3e ]] ||
+                   cmp -s "$payload[paper]" "$target[paper]" ;;
+        helper) [[ -x $target[helper] ]] && LC_ALL=C grep -aqF 'Greenbar-60.png' "$target[helper]" &&
+                    LC_ALL=C grep -aqF 'iTerm2 API handshake failed' "$target[helper]" ;;
+        startup) [[ $(osadecompile "$startup" 2>/dev/null) == "$(<src/AutoLaunch.applescript)" ]] ;;
+        # The manual install shipped a light-only truecolor skin.
+        skin) [[ $(digest "$skin") == 60e138f4151075ed064a26e516539a28883ade7dd06c28717ecf35e7d5aae6ab ]] ||
+                  cmp -s "$payload[skin]" "$skin" ;;
+        *) cmp -s "$payload[$1]" "$target[$1]" ;;
+    esac
+}
+
+choose_appearance() {
+    local choice=${1-}
+    local -a modes=(system light dark)
+    if [[ -z $choice ]]; then
+        local selected=${modes[(ie)$appearance]}
+        (( selected <= $#modes )) || selected=1
+        print
+        print -r -- "  ${accent-}1${reset-}   System    Follow macOS"
+        print -r -- "  ${accent-}2${reset-}   Light     Greenbar"
+        print -r -- "  ${accent-}3${reset-}   Dark      Graphite"
+        print -r -- "  ${accent-}0${reset-}   Cancel"
+        print
+        read -r "choice?  Appearance [$selected]  " || return 1
+        choice=${choice:-$selected}
+    fi
+    case $choice in
+        1|2|3) appearance=$modes[$choice] ;;
+        system|light|dark) appearance=$choice ;;
+        0) return 1 ;;
+        *) fail 'Choose 1 (system), 2 (light), 3 (dark) or 0 (cancel).' ;;
+    esac
+}
+
+switch_theme() {
+    if [[ ! -f $record/graphite.sha || ! -f $record/profile.sha || ! -f $profile ]]; then
+        print 'Install or update DECwriter first.'
+        return 1
+    fi
+    [[ ! -L $profile && $(digest "$profile") == "$(<"$record/profile.sha")" ]] ||
+        fail "Keeping your edited profile at $profile"
+    choose_appearance "${1-}" || return 0
+    mkdir -p dist/tmp
+    local tmp
+    tmp=$(mktemp "$PWD/dist/tmp/profile.XXXXXXXX")
+    {
+        osascript -l JavaScript tools/profile.js "$profile" "$folder" "$appearance" > "$tmp"
+        [[ $(plutil -extract Profiles.0.Guid raw "$tmp") == "$guid" ]] || fail 'Invalid profile.'
+        install -S -m 644 "$tmp" "$profile"
+        digest "$tmp" > "$record/profile.sha"
+        print -r -- "$appearance" > "$record/appearance"
+    } always {
+        rm -f -- "$tmp"
+    }
+    start_feed
+    print "DECwriter appearance set to $appearance."
+    exit 0
+}
+
+install_theme() {
+    if (( legacy )); then
+        print 'Found an earlier manual installation. Setup will manage its matching files.'
+    fi
+    choose_appearance "${1-}" || return 0
+    print
+    print "  DECwriter     Default profile ($appearance) · Fonts · Autostart"
+    if [[ -n $rc ]]; then print -r -- "  MC skin       ${(D)rc}"; fi
+    print '  All profiles  Margins 40 × 2 pt · Local API on · Auto Composer off'
+    print
+    confirm '  Install? [Y/n]' || return 0
+    build
+
+    local key file old
+    local -a changes
+    for key in $items; do
+        file=$target[$key]
+        if [[ -e $file || -L $file ]]; then
+            [[ -f $file && ! -L $file ]] || fail "Unexpected file type at $file"
+            if [[ -f $record/$key.sha ]]; then
+                [[ $(digest "$file") == "$(<"$record/$key.sha")" ]] ||
+                    fail "Keeping your edited file. Installation stopped at $file"
+            elif (( !legacy )) && [[ $key == (font|cjk|skin) ]] && cmp -s "$payload[$key]" "$file"; then
+                continue
+            elif (( !legacy )) || ! legacy_match "$key"; then
+                fail "Installation stopped to preserve $file"
+            fi
+        fi
+        changes+=("$key")
+    done
+
+    if [[ -n $rc && ( -e $rc || -L $rc ) && ( ! -f $rc || ! -w $rc ) ]]; then
+        fail "Cannot update $rc"
+    fi
+    ensure_app
+    if [[ -n $rc ]]; then mkdir -p "${rc:h}"; fi
+    mkdir -p "$record" "${profile:h}" "${font:h}" "${skin:h}"
+    if [[ ! -d ${startup:h} ]]; then
+        mkdir -p "${startup:h}"
+        touch "$record/new-startup"
+    fi
+    for key in rc skin startup; do print -r -- "${(P)key}" > "$record/$key.path"; done
+    # Keep the original setting on updates, unless the user has since changed it.
+    for key in "${(@k)prefs}" "$defaultKey"; do
+        old=$(read_pref "$key")
+        if [[ ! -f $record/$key || $old != ${prefs[$key]-$guid} ]]; then
+            print -r -- "$old" > "$record/$key"
+        fi
+    done
+
+    stop_feed
+    for key in $changes; do
+        file=$target[$key]
+        if [[ $key == helper ]]; then
+            install -S -m 755 "$payload[$key]" "$file"
+        else
+            install -S -m 644 "$payload[$key]" "$file"
+        fi
+        digest "$payload[$key]" > "$record/$key.sha"
+    done
+    print -r -- "$appearance" > "$record/appearance"
+
+    if [[ -n $rc ]]; then
+        if [[ ! -e $rc || $mapfile[$rc] != *MC_SKIN* ]]; then
+            if [[ ! -e $rc ]]; then touch "$record/new-rc"; fi
+            print -rn -- "$snippet" >> "$rc"
+            touch "$record/hook"
+        elif (( legacy )) && [[ $mapfile[$rc] == *"$snippet"* ]]; then
+            touch "$record/hook"
+        elif [[ ! -f $record/hook ]]; then
+            print 'Kept the existing MC_SKIN setting. Use mc -S greenbar to select the skin.'
+        fi
+    else
+        print 'Use mc -S greenbar to select the skin in your shell.'
+    fi
+
+    for key in "${(@k)prefs}"; do write_pref "$key" "$prefs[$key]"; done
+    set_default "$guid"
+    start_feed
+    print 'Installed. Open a new iTerm2 window. If margins or scrolling have not updated,'
+    print 'quit and reopen iTerm2 after saving your work. Allow Automation if prompted.'
+    exit 0
+}
+
+uninstall_theme() {
+    if [[ ! -d $record ]] && (( !legacy )); then
+        print 'No DECwriter installation found.'
+        return
+    fi
+    if (( legacy )); then
+        print 'Manual installation found. Only matching theme files will be removed.'
+        print 'There is no record of earlier global settings. Margins and API settings will stay as they are.'
+    else
+        print 'Remove installed files and restore the previous iTerm2 settings.'
+        print 'Files and settings you changed after setup will be kept.'
+    fi
+    confirm 'Uninstall DECwriter for this user? [y/N]' || return 0
+
+    local key file old
+    local -a remove
+    for key in $items; do
+        file=$target[$key]
+        [[ -e $file || -L $file ]] || continue
+        if [[ -f $file && ! -L $file ]] &&
+           { { (( legacy )) && legacy_match "$key" } ||
+             [[ -f $record/$key.sha && $(digest "$file") == "$(<"$record/$key.sha")" ]] }; then
+            remove+=("$key")
+        else
+            print -r -- "Keeping $file"
+        fi
+    done
+
+    if [[ $(read_pref "$defaultKey") == $guid && ( -f $record/$defaultKey || -n ${remove[(r)profile]-} || ! -e $profile ) ]]; then
+        old=''
+        if [[ -f $record/$defaultKey ]]; then old=$(<"$record/$defaultKey"); fi
+        if [[ -n $old && $old != $guid ]]; then
+            set_default "$old"
+        else
+            defaults delete "$domain" "$defaultKey"
+        fi
+    fi
+    if [[ -n ${remove[(r)helper]-} || ( ! -e $folder/Pinfeed && -f $record/helper.sha ) ]]; then
+        stop_feed
+        for file in "$folder"/Feed-<->-[ab].tif(N.); do rm -- "$file"; done
+    fi
+    for key in $remove; do rm -- "$target[$key]"; done
+
+    if [[ -n $rc && -f $rc && ( -f $record/hook || $legacy == 1 ) ]]; then
+        local content=$mapfile[$rc]
+        if [[ $content == *"$snippet"* ]]; then
+            content=${content/"$snippet"/}
+            if [[ -z $content && -f $record/new-rc && ! -L $rc ]]; then
+                rm -- "$rc"
+            else
+                print -rn -- "$content" > "$rc"
+            fi
+        fi
+    fi
+    for key in "${(@k)prefs}"; do
+        [[ -f $record/$key && $(read_pref "$key") == $prefs[$key] ]] || continue
+        write_pref "$key" "$(<"$record/$key")"
+    done
+    if [[ -d $record ]]; then
+        if [[ -f $record/new-startup ]]; then rmdir "${startup:h}" 2>/dev/null || true; fi
+        for key in $items; do rm -f -- "$record/$key.sha"; done
+        for key in "${(@k)prefs}" "$defaultKey" rc.path startup.path skin.path hook new-rc new-startup appearance; do
+            rm -f -- "$record/$key"
+        done
+        rmdir "$record" 2>/dev/null || true
+    fi
+    rmdir "$folder" 2>/dev/null || true
+    print 'Uninstalled. Existing windows can keep the old appearance until reopened.'
+    exit 0
+}
+
+menu() {
+    local choice mode='Ready to install'
+    if (( legacy )); then mode='Manual installation'; fi
+    if [[ -d $record ]]; then mode='Installed'; fi
+    local accent='' bold='' reset=''
+    if [[ -t 1 && -z ${NO_COLOR-} && ${TERM-} != dumb ]]; then
+        accent=$'\e[36m'
+        bold=$'\e[1m'
+        reset=$'\e[0m'
+    fi
+    print
+    print -r -- "  ${bold}DECwriter${reset} for iTerm2                  ${accent}$mode${reset}"
+    print -r -- "  ${accent}-----------------------------------------------------------${reset}"
+    print
+    print -r -- "  ${accent}1${reset}   Build and install/update"
+    print -r -- "  ${accent}2${reset}   Uninstall"
+    print -r -- "  ${accent}3${reset}   Switch appearance"
+    print
+    print -r -- "  ${accent}0${reset}   Quit"
+    print
+    read -r 'choice?  Choose an action [1]  ' || exit 0
+    case $choice in
+        1|'') install_theme ;;
+        2) uninstall_theme ;;
+        3) if [[ -f $record/graphite.sha ]]; then switch_theme; else print 'Install or update DECwriter first.'; fi ;;
+        0) exit 0 ;;
+        *) print 'Choose 1, 2, 3 or 0.' ;;
+    esac
+}
+
+case ${1-} in
+    '') menu; exec /bin/zsh -f "$entry" ;;
+    install) install_theme "${2-}" ;;
+    theme) switch_theme "${2-}" ;;
+    uninstall) uninstall_theme ;;
+esac
